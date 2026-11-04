@@ -132,6 +132,7 @@ struct idevicerestore_client_t {
 	/* The Status of the last StatusMsg the restore OS sent, once one did. */
 	int final_status_received;
 	uint64_t final_status;
+	char* iboot_before_ibec; /* iBoot build-version before the iBEC was sent from Recovery mode */
 };
 
 extern int global_quit_flag;
