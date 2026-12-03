@@ -649,7 +649,7 @@ int idevicerestore_start(struct idevicerestore_client_t* client)
 		unsigned char fwsha1[20];
 		unsigned char *p_fwsha1 = NULL;
 		plist_t signed_fws = NULL;
-		int res = ipsw_get_signed_firmwares(client->device->product_type, &signed_fws);
+		int res = ipsw_get_signed_firmwares(client->device->product_type, client->cache_dir, &signed_fws);
 		if (res < 0) {
 			logger(LL_ERROR, "Could not fetch list of signed firmwares.\n");
 			return res;

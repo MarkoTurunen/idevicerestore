@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <time.h>
 #include <zip.h>
 
 #include <libimobiledevice-glue/sha.h>
@@ -1081,11 +1082,10 @@ int ipsw_list_contents(ipsw_archive_t ipsw, ipsw_list_cb cb, void *ctx)
 	return ret;
 }
 
-int ipsw_get_signed_firmwares(const char* product, plist_t* firmwares)
+/* Parses the JSON answer of api.ipsw.me/v4/device/<product>. On success returns 0 and the
+ * signed firmwares in *firmwares; otherwise returns -1 and a static reason in *reason. */
+static int _ipsw_parse_signed_firmwares(const char* product, const char* jdata, size_t jsize, plist_t* firmwares, const char** reason)
 {
-	char url[256];
-	char *jdata = NULL;
-	size_t jsize = 0;
 	plist_t dict = NULL;
 	plist_t node = NULL;
 	plist_t fws = NULL;
@@ -1093,40 +1093,29 @@ int ipsw_get_signed_firmwares(const char* product, plist_t* firmwares)
 	uint32_t count = 0;
 	uint32_t i = 0;
 
-	if (!product || !firmwares) {
-		return -1;
-	}
-
 	*firmwares = NULL;
-	snprintf(url, sizeof(url), "https://api.ipsw.me/v4/device/%s", product);
-
-	if (download_to_buffer(url, (void**)&jdata, &jsize) < 0) {
-		logger(LL_ERROR, "Download from %s failed.\n", url);
-		return -1;
-	}
 	plist_from_json(jdata, jsize, &dict);
-	free(jdata);
 	if (!dict || plist_get_node_type(dict) != PLIST_DICT) {
-		logger(LL_ERROR, "Failed to parse json data.\n");
+		*reason = "Failed to parse json data.";
 		plist_free(dict);
 		return -1;
 	}
 
 	node = plist_dict_get_item(dict, "identifier");
 	if (!node || plist_get_node_type(node) != PLIST_STRING) {
-		logger(LL_ERROR, "Unexpected json data returned - missing 'identifier'\n");
+		*reason = "Unexpected json data returned - missing 'identifier'";
 		plist_free(dict);
 		return -1;
 	}
 	product_type = plist_get_string_ptr(node, NULL);
 	if (!product_type || strcmp(product_type, product) != 0) {
-		logger(LL_ERROR, "Unexpected json data returned - failed to read identifier\n");
+		*reason = "Unexpected json data returned - failed to read identifier";
 		plist_free(dict);
 		return -1;
 	}
 	fws = plist_dict_get_item(dict, "firmwares");
 	if (!fws || plist_get_node_type(fws) != PLIST_ARRAY) {
-		logger(LL_ERROR, "Unexpected json data returned - missing 'firmwares'\n");
+		*reason = "Unexpected json data returned - missing 'firmwares'";
 		plist_free(dict);
 		return -1;
 	}
@@ -1147,6 +1136,129 @@ int ipsw_get_signed_firmwares(const char* product, plist_t* firmwares)
 	plist_free(dict);
 
 	return 0;
+}
+
+/* <cache_dir>/signed-firmwares/<product>.json, or NULL without a cache folder */
+static char* _ipsw_signed_firmwares_cache_path(const char* cache_dir, const char* product)
+{
+	if (!cache_dir || !*cache_dir || strchr(product, '/') || product[0] == '.') {
+		return NULL;
+	}
+	size_t len = strlen(cache_dir) + strlen("/signed-firmwares/") + strlen(product) + strlen(".json") + 1;
+	char* path = (char*)malloc(len);
+	if (path) {
+		snprintf(path, len, "%s/signed-firmwares/%s.json", cache_dir, product);
+	}
+	return path;
+}
+
+static void _ipsw_store_signed_firmwares(const char* cache_dir, const char* product, const char* jdata, size_t jsize)
+{
+	char* path = _ipsw_signed_firmwares_cache_path(cache_dir, product);
+	if (!path) {
+		return;
+	}
+	size_t dlen = strlen(cache_dir) + strlen("/signed-firmwares") + 1;
+	char* dir = (char*)malloc(dlen);
+	if (!dir) {
+		free(path);
+		return;
+	}
+	snprintf(dir, dlen, "%s/signed-firmwares", cache_dir);
+	mkdir_with_parents(dir, 0755);
+	free(dir);
+
+	/* Write to a temporary file and rename, so a restore on another port never reads half a file. */
+	size_t tlen = strlen(path) + 32;
+	char* tmp = (char*)malloc(tlen);
+	if (!tmp) {
+		free(path);
+		return;
+	}
+	snprintf(tmp, tlen, "%s.%d.tmp", path, (int)getpid());
+	FILE* out = fopen(tmp, "wb");
+	int written = out && fwrite(jdata, 1, jsize, out) == jsize;
+	if (out && fclose(out) != 0) {
+		written = 0;
+	}
+	if (written && rename(tmp, path) == 0) {
+		logger(LL_VERBOSE, "Stored list of signed firmwares in %s\n", path);
+	} else {
+		logger(LL_WARNING, "Could not store list of signed firmwares in %s\n", path);
+		remove(tmp);
+	}
+	free(tmp);
+	free(path);
+}
+
+/* Reads the last good answer for product from the cache folder. Returns 0 on success. */
+static int _ipsw_load_cached_signed_firmwares(const char* cache_dir, const char* product, plist_t* firmwares)
+{
+	char* path = _ipsw_signed_firmwares_cache_path(cache_dir, product);
+	if (!path) {
+		return -1;
+	}
+	struct stat st;
+	void* data = NULL;
+	size_t size = 0;
+	const char* reason = NULL;
+	int res = -1;
+	/* read_file logs an error for a missing file; a missing cache file is normal */
+	if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && read_file(path, &data, &size) == 0 && size > 0) {
+		res = _ipsw_parse_signed_firmwares(product, (const char*)data, size, firmwares, &reason);
+		if (res == 0) {
+			long long age = (long long)(time(NULL) - st.st_mtime);
+			if (age < 0) {
+				age = 0;
+			}
+			logger(LL_WARNING, "Using the cached list of signed firmwares for %s from %s, saved %lld min ago (%lld s). Apple's TSS server still decides whether the build is signed.\n", product, path, age / 60, age);
+		} else {
+			logger(LL_WARNING, "Ignoring unreadable cached list of signed firmwares %s: %s\n", path, reason);
+		}
+	} else {
+		logger(LL_WARNING, "No cached list of signed firmwares for %s in %s\n", product, path);
+	}
+	free(data);
+	free(path);
+	return res;
+}
+
+int ipsw_get_signed_firmwares(const char* product, const char* cache_dir, plist_t* firmwares)
+{
+	char url[256];
+	char *jdata = NULL;
+	size_t jsize = 0;
+	const char* reason = NULL;
+
+	if (!product || !firmwares) {
+		return -1;
+	}
+
+	*firmwares = NULL;
+	snprintf(url, sizeof(url), "https://api.ipsw.me/v4/device/%s", product);
+
+	if (download_to_buffer(url, (void**)&jdata, &jsize) < 0) {
+		logger(LL_WARNING, "Download from %s failed.\n", url);
+	} else if (_ipsw_parse_signed_firmwares(product, jdata, jsize, firmwares, &reason) == 0) {
+		_ipsw_store_signed_firmwares(cache_dir, product, jdata, jsize);
+		free(jdata);
+		return 0;
+	} else {
+		logger(LL_WARNING, "The answer from %s (%zu bytes) is not a usable list of signed firmwares: %s\n", url, jsize, reason);
+	}
+	free(jdata);
+
+	/* api.ipsw.me is down or answers with something else: fall back to the last good answer. */
+	if (_ipsw_load_cached_signed_firmwares(cache_dir, product, firmwares) == 0) {
+		return 0;
+	}
+
+	if (reason) {
+		logger(LL_ERROR, "%s\n", reason);
+	} else {
+		logger(LL_ERROR, "Download from %s failed.\n", url);
+	}
+	return -1;
 }
 
 int ipsw_get_latest_fw(plist_t version_data, const char* product, char** fwurl, unsigned char* sha1buf)
