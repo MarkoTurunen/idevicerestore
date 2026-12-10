@@ -96,6 +96,7 @@ static struct option longopts[] = {
 	{ "ignore-errors",  no_argument,       NULL,  1  },
 	{ "variant",        required_argument, NULL,  2  },
 	{ "logfile",        required_argument, NULL,  3  },
+	{ "exit-restore-mode", no_argument,    NULL,  5  },
 #ifdef __APPLE__
 	{ "exclusive-usb",  no_argument,       NULL,  4  },
 #endif
@@ -174,6 +175,8 @@ static void usage(int argc, char* argv[], int err)
 	"                        errors (like a failed baseband update)\n" \
 	"                        WARNING: This might render the device unable to boot\n" \
 	"                        or only partially functioning. Use with caution.\n" \
+	"  --exit-restore-mode   Only reboot a device left in restore mode to Recovery\n" \
+	"                        mode, then exit (no firmware, no restore)\n" \
 	"\n" \
 	"Homepage:    <" PACKAGE_URL ">\n" \
 	"Bug Reports: <" PACKAGE_BUGREPORT ">\n",
@@ -478,6 +481,39 @@ static void wait_for_restore_mode(struct idevicerestore_client_t* client)
 	}
 }
 
+/* --exit-restore-mode: a restore that lost USB can leave the device in restore mode. The caller has to wait for its
+ * turn before it may restore again, which can take half an hour, and after such a wait restored did not reboot the
+ * device any more (YWME, iPhone SE 2nd Gen, 2026-12-10). This reboots it to Recovery right away, where it waits
+ * with auto-boot=false, and exits without touching any firmware. Returns 0 when the device is not in restore mode
+ * or came back in Recovery or DFU mode. */
+static int idevicerestore_exit_restore_mode(struct idevicerestore_client_t* client)
+{
+	if (client->mode != MODE_RESTORE) {
+		logger(LL_INFO, "Device is not in restore mode, nothing to do\n");
+		return 0;
+	}
+	if (restore_reboot(client) < 0) {
+		logger(LL_ERROR, "Unable to exit restore mode\n");
+		return -2;
+	}
+	mutex_lock(&client->device_event_mutex);
+	if (client->mode == MODE_UNKNOWN) {
+		cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 60000);
+	}
+	if (client->mode == MODE_UNKNOWN || (client->flags & FLAG_QUIT)) {
+		mutex_unlock(&client->device_event_mutex);
+		logger(LL_ERROR, "Device did not come back after leaving restore mode\n");
+		return -1;
+	}
+	logger(LL_INFO, "Found device in %s mode\n", client->mode->string);
+	int result = (client->mode == MODE_RECOVERY || client->mode == MODE_DFU) ? 0 : -1;
+	mutex_unlock(&client->device_event_mutex);
+	if (result < 0) {
+		logger(LL_ERROR, "Device left restore mode but is not in Recovery mode\n");
+	}
+	return result;
+}
+
 int idevicerestore_start(struct idevicerestore_client_t* client)
 {
 	int tss_enabled = 0;
@@ -494,7 +530,7 @@ int idevicerestore_start(struct idevicerestore_client_t* client)
 		return -1;
 	}
 
-	if (!client->ipsw && !(client->flags & FLAG_PWN) && !(client->flags & FLAG_LATEST)) {
+	if (!client->ipsw && !(client->flags & (FLAG_PWN | FLAG_LATEST | FLAG_EXIT_RESTORE_MODE))) {
 		logger(LL_ERROR, "no ipsw file given\n");
 		return -1;
 	}
@@ -538,6 +574,10 @@ int idevicerestore_start(struct idevicerestore_client_t* client)
 	idevicerestore_progress(client, RESTORE_STEP_DETECT, 0.1);
 	logger(LL_INFO, "Found device in %s mode\n", client->mode->string);
 	mutex_unlock(&client->device_event_mutex);
+
+	if (client->flags & FLAG_EXIT_RESTORE_MODE) {
+		return idevicerestore_exit_restore_mode(client);
+	}
 
 	if (client->mode == MODE_WTF) {
 		unsigned int cpid = 0;
@@ -2260,6 +2300,10 @@ int main(int argc, char* argv[])
 			break;
 #endif
 
+		case 5:
+			client->flags |= FLAG_EXIT_RESTORE_MODE;
+			break;
+
 		default:
 			usage(argc, argv, 1);
 			return EXIT_FAILURE;
@@ -2275,7 +2319,7 @@ int main(int argc, char* argv[])
 		return (ipsw_print_info(*(argv + optind)) == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 	}
 
-	if (((argc-optind) == 1) || (client->flags & FLAG_PWN) || (client->flags & FLAG_LATEST)) {
+	if (((argc-optind) == 1) || (client->flags & (FLAG_PWN | FLAG_LATEST | FLAG_EXIT_RESTORE_MODE))) {
 		argc -= optind;
 		argv += optind;
 
